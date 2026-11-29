@@ -286,15 +286,60 @@ static inline MTL4VisibilityOptions resource_vis(void) { return MTL4VisibilityOp
 // Residency churn by call site (the power line every 300 frames, mtl_res_stats): each commit with changes is a kernel call whose cost grows with what was added or removed
 enum { RS_SITES = 16 }; static struct { int line; uint64_t n, bytes; } g_rs_site[RS_SITES]; static uint64_t g_rs_rm, g_rs_commits, g_rs_commit_ns;
 #define res_add(r) res_add_at((r), __LINE__)
+// X46, from upstream 9143b6ff (PR #1971): file pages under a shared buffer that joins the set are wired through the CPU's fault path (mlock) before the commit, and given back after it.
+// The commit wires an added buffer's pages itself, and pages a file in from the GPU driver's wiring path (IOGPUResourceGroupUpdateResources → the VM → APFS pagein); with the guest's memory
+// in files that page-in can wait for good: the game freezes with sound and no picture, the commit's thread in iokit_user_client_trap. mlock runs outside g_res_mu. DM_NVN_FILE_WIRE=0: as before
+typedef struct { void *p; size_t n; } fwire_t; static fwire_t *g_fwire; static size_t g_nfwire, g_cfwire; static uint64_t g_fwire_n, g_fwire_bytes, g_fwire_ns; static _Atomic uint64_t g_fwire_fail;
+static int file_wire_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_FILE_WIRE"); v = !(e && !strcmp(e, "0")); MLOG("residency: file pages under a buffer are %s before its commit (DM_NVN_FILE_WIRE)", v ? "wired with mlock" : "left to the commit"); } return v; }
+static int range_file_backed(const void *p, size_t n) {
+    vm_address_t a = (vm_address_t)p, e = a + n; natural_t depth = 0;
+    while (a < e) {
+        vm_address_t r = a; vm_size_t sz = 0; vm_region_submap_info_data_64_t info; mach_msg_type_number_t c = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (vm_region_recurse_64(mach_task_self(), &r, &sz, &depth, (vm_region_recurse_info_t)&info, &c) || !sz || r >= e) return 0;
+        if (info.is_submap) { depth++; continue; }
+        if (info.external_pager) return 1;
+        if (sz >= e - r) break;
+        a = r + sz;
+    }
+    return 0;
+}
+static fwire_t file_wire_prep(id<MTLAllocation> r, uint64_t *ns_out) {
+    id<MTLBuffer> b = (id<MTLBuffer>)r;
+    if (!b.contents) return (fwire_t){NULL, 0};
+    uintptr_t pg = (uintptr_t)getpagesize(), lo = (uintptr_t)b.contents & ~(pg - 1), hi = ((uintptr_t)b.contents + b.length + pg - 1) & ~(pg - 1);
+    if (!range_file_backed((void *)lo, hi - lo)) return (fwire_t){NULL, 0};
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (mlock((void *)lo, hi - lo)) {   // the commit pages them in itself, as before
+        if (!atomic_fetch_add(&g_fwire_fail, 1)) MLOG("[RED] residency: file pages under a buffer of %.1f MB could not be wired before the commit (mlock errno %d); the commit pages them in itself", (hi - lo) / 1048576.0, errno);
+        return (fwire_t){NULL, 0};
+    }
+    *ns_out = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+    return (fwire_t){(void *)lo, hi - lo};
+}
+static void file_wire_record(fwire_t fw, uint64_t dt) {   // Caller holds g_res_mu
+    g_fwire_ns += dt; g_fwire_n++; g_fwire_bytes += fw.n;
+    if (g_nfwire == g_cfwire) { size_t n = g_cfwire ? 2 * g_cfwire : 64; void *grown = realloc(g_fwire, n * sizeof *g_fwire); if (!grown) { munlock(fw.p, fw.n); return; } g_fwire = grown; g_cfwire = n; }
+    g_fwire[g_nfwire++] = fw;
+}
+static void file_unwire(fwire_t *fw, size_t n) { for (size_t i = 0; i < n; i++) munlock(fw[i].p, fw[i].n); free(fw); }   // a range the game has mapped anew meanwhile fails, harmlessly
 // Both run on guest threads too (pool_res from mtl_addr, uploads), whose implicit autorelease pools never drain; containsObject: / removeObject: on a weak NSHashTable leave the object
 // autoreleased in the calling thread's pool (measured in a standalone test: the object outlived its last strong reference until the thread ended), so each has a pool of its own
 static void res_add_at(id<MTLAllocation> allocation, int line) { @autoreleasepool {
     if (!allocation) return;
     // An indirectly addressed placed texture needs its heap resident. The heap owner below removes it only after the last texture/view has gone.
     id<MTLAllocation> r = [(id)allocation conformsToProtocol:@protocol(MTLResource)] && ((id<MTLResource>)allocation).heap ? (id)((id<MTLResource>)allocation).heap : allocation;
+    int maybe_file = file_wire_on() && [(id)r conformsToProtocol:@protocol(MTLBuffer)] && ((id<MTLBuffer>)r).storageMode == MTLStorageModeShared && ((id<MTLBuffer>)r).length > 0;
+    fwire_t fw = {NULL, 0}; uint64_t fw_ns = 0;
     pthread_mutex_lock(&g_res_mu);
     if (!g_res_objects) g_res_objects = [NSHashTable weakObjectsHashTable];
     if ([g_res_objects containsObject:r]) { pthread_mutex_unlock(&g_res_mu); return; }   // already resident (a shared texture resolved again): marking the set dirty would cost a commit that changes nothing
+    if (maybe_file) {
+        pthread_mutex_unlock(&g_res_mu);
+        fw = file_wire_prep(r, &fw_ns);   // before it joins the set: the commit that carries it takes this range with it and gives it back after (res_commit)
+        pthread_mutex_lock(&g_res_mu);
+        if ([g_res_objects containsObject:r]) { pthread_mutex_unlock(&g_res_mu); if (fw.p) munlock(fw.p, fw.n); return; }
+    }
+    if (fw.p) file_wire_record(fw, fw_ns);
     { int k = 0; while (k < RS_SITES - 1 && g_rs_site[k].line && g_rs_site[k].line != line) k++; g_rs_site[k].line = line; g_rs_site[k].n++; g_rs_site[k].bytes += r.allocatedSize; }
     [g_res addAllocation:(id<MTLAllocation>)r];
     [g_res_objects addObject:r];
@@ -440,18 +485,23 @@ static uint64_t guard_used(void) { return atomic_load_explicit(&g_guard_set, mem
 static void guard_raise(int lv) { int cur = atomic_load(&g_guard_lv); while (lv > cur && !atomic_compare_exchange_weak(&g_guard_lv, &cur, lv)) {} }
 static void guard_act(uint64_t fence);
 static void res_commit(void) {
+    fwire_t *fw = NULL; size_t nfw = 0;
     pthread_mutex_lock(&g_res_mu);
     if (g_res_dirty) {
         uint64_t used = guard_used(); int lv = guard_level(used);
         if (lv) guard_raise(lv);
         if (lv == GUARD_WALL && g_res_grew) {   // removals alone always go through: they are what brings the set down
             static uint64_t refused; if (!refused++) MLOG("[RED] GPU memory guard: %llu MB at Metal's working set of %llu MB: this residency commit and any after it that add to the set are not made", (unsigned long long)(used >> 20), (unsigned long long)(g_guard.wall >> 20));
-            pthread_mutex_unlock(&g_res_mu); return;
+            fw = g_fwire; nfw = g_nfwire; g_fwire = NULL; g_nfwire = g_cfwire = 0;   // no commit takes these ranges: given back now
+            pthread_mutex_unlock(&g_res_mu); if (fw) file_unwire(fw, nfw); return;
         }
         uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); [g_res commit]; g_res_dirty = g_res_grew = 0; g_rs_commits++; g_rs_commit_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
         atomic_store_explicit(&g_guard_set, g_res.allocatedSize, memory_order_relaxed);
+        fw = g_fwire; nfw = g_nfwire; g_fwire = NULL; g_nfwire = g_cfwire = 0;   // the file pages wired for exactly these changes: the commit holds them for the GPU now
+        { static uint64_t said; if (g_fwire_n && (said++ < 3 || !(g_rs_commits % 2000))) MLOG("residency: file-backed buffers wired before their commit %llu, %.0f MB, %.1f ms in all (refused %llu)", (unsigned long long)g_fwire_n, g_fwire_bytes / 1048576.0, g_fwire_ns / 1e6, (unsigned long long)atomic_load(&g_fwire_fail)); }
     }
     pthread_mutex_unlock(&g_res_mu);
+    if (fw) file_unwire(fw, nfw);
 }
 // What the residency set holds: totals by kind and the largest objects. At the first GPU out-of-memory error (the error names none of them), and for DM_CTL "restop" (hle_hid.c). The set holds
 // the game's pools (shared buffers over guest memory), textures, heaps and staging alike
