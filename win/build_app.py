@@ -380,6 +380,7 @@ def main():
     files, incs = host_sources(gen / 'profile')
     if (IOS / 'Sources').resolve() not in incs: incs.append((IOS / 'Sources').resolve())   # win/ios/*.m include the iOS app's headers (DmGameMenu.h, DmLayout.h), as Xcode's project folder does
     files += [p.resolve() for p in sorted((IOS / 'Sources').glob('*.m'))] + [(WIN / 'ios/Launcher.m').resolve(), (WIN / 'ios/GameMenu.m').resolve(), (WIN / 'ios/DataHelp.m').resolve(), (WIN / 'ios/nxw_unzip.c').resolve(), es.resolve()]
+    if exe_only: files = [f for f in files if f.name not in ('DataHelp.m', 'nxw_unzip.c')]   # the split build's data screen, which this tree's main.m does not call (nxw_data_found is the X line's main.m's)
     fws = frameworks(sdk, files)
     rt = compat_rt_needed(clang)
     if rt:
