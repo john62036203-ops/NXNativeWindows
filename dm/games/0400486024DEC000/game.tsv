@@ -34,7 +34,8 @@ mem_alias	0x200000000
 # 6.2 GB heap, asks MapPhysicalMemory for 38 MB more as the cutscene starts, and is refused ("2.73 GB mapped, the application pool is full"); the SDK frees cached pages and
 # retries, the cutscene's AV1 decoder never opens, and the fade-in stays white for good. Without the check the map is made (with the 8 GB alias region above to hold it); the
 # guest's memory is in files on the iPhone (DM_GUEST_FILE), so pages it maps and does not touch cost nothing
-mem_map_limit	off
+# fw2: on, with DM_MAP_EXTRA_MB (512 MB by default) more than the pool leaves (hle_svc.c map_extra); DM_MAP_LIMIT=0 in env.txt is the line above again
+mem_map_limit	on
 mem_stack	0x10000000
 app_pool	0x240000000
 sys_resource	0x3000000

@@ -380,7 +380,22 @@ static _Atomic int64_t g_alias_mapped;   // bytes mapped in the alias region (pa
 // SetHeapSize charged the rewritten modules' size instead (their patch areas and key pages included), which GetInfo never reported: a game whose modules were larger than mem_used was
 // refused the heap the host had just offered (ResultLimitReached; MIO: Memories in Orbit, 68 MB of modules against the default 64 MB, aborted in nninitStartup, GitHub issue #941).
 // mem_used only sets what the game sees (its heap size, as on hardware); the host's own module copies (patch areas, key pages) are not the Switch's to count
-static uint64_t used_beside_heap(void) { return (uint64_t)DM_GAME_MEM_USED + big_bss_bytes() + (DM_GAME_MEM_MAP_LIMIT ? (uint64_t)atomic_load(&g_alias_mapped) : 0); }
+// fw2 (the X line's X45): the map limit with room to spare, and both at run time. DM_MAP_LIMIT=0 / 1 overrides the profile's mem_map_limit; DM_MAP_EXTRA_MB=<MB> (default 512, 0 = none,
+// at most 4096): the alias region may hold this much more than the pool leaves it, and that much of what is mapped there is left out of the used memory, so the game sees the room it
+// is given. Ocarina of Time on an 8 GB iPhone: without the limit the mapped total grows as areas stream in (2.5 GB in the Ice Cavern, 4.0 GB riding across Hyrule Field) and iOS reports
+// critical memory pressure; with the bare limit (2.74 GB) an area stops loading and the player stands still, and the Master Sword cutscene stays white
+static int map_limit_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_MAP_LIMIT"); v = e && *e ? atoi(e) != 0 : DM_GAME_MEM_MAP_LIMIT; } return v; }
+static int64_t map_extra(void) {
+    static int64_t x = -1;
+    if (x < 0) { const char *e = getenv("DM_MAP_EXTRA_MB"); long mb = e && *e ? atol(e) : 512; if (mb < 0) mb = 0; if (mb > 4096) mb = 4096; x = (int64_t)mb << 20;
+        LOG("[mem] map limit: %s%s (DM_MAP_LIMIT), %ld MB more than the application pool leaves the alias region (DM_MAP_EXTRA_MB)", map_limit_on() ? "on" : "off", getenv("DM_MAP_LIMIT") ? "" : ", the profile's", mb); }
+    return x;
+}
+static uint64_t used_beside_heap(void) {
+    uint64_t v = (uint64_t)DM_GAME_MEM_USED + big_bss_bytes();
+    if (map_limit_on()) { int64_t am = (int64_t)atomic_load(&g_alias_mapped) - map_extra(); if (am > 0) v += (uint64_t)am; }
+    return v;
+}
 
 // For memory accounting (memstat.m): the range of the whole guest address space block (base = NULL when not initialized)
 void svc_guest_range(uint8_t **base, size_t *size) { *base = g_as; *size = g_reserve; }
@@ -997,7 +1012,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         // and maps new ones for later allocations, until a map fails: then it unmaps the cached block and retries (measured on the Mac: the refused 4 MB map at +0x43e2c000 was followed by
         // UnmapPhysicalMemory of the 3.15 GB block and the same map again). Without the limit the mapped total went past the pool in the first minute and the freed block stayed mapped.
         // Off by default: Ace Attorney Investigations Collection maps a little more than the 1 GB pool its profile reports
-        if (DM_GAME_MEM_MAP_LIMIT && num == 0x2C) {
+        if (map_limit_on() && num == 0x2C) {
             int64_t room = (int64_t)APP_POOL - (int64_t)(g_heap_cur + used_beside_heap());   // used_beside_heap holds the mapped pages with mem_map_limit
             if (need && need > room) {
                 pthread_mutex_unlock(&g_map_lock);
