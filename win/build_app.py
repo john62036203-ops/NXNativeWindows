@@ -396,6 +396,13 @@ def main():
     if env.get('NXW_ENTITLEMENTS', '1') != '0':
       import macho_sign
       ents = {'com.apple.developer.kernel.increased-memory-limit': True}
+      # Extended Virtual Addressing: without it iOS limits one reservation to about 6 GiB, and a profile that reserves more (the Switch 2 RE Engine games' 40 GiB
+      # alias region: upstream dm/games/0400C76024710000/README.md, "Reported iOS runs") fails at start. Asked for when the profile's reservation is larger, or NXW_EXTENDED_VA=1
+      def _gb(k):
+          try: return int(str(gp(k) or '0'), 0) / 2**30
+          except ValueError: return 0
+      if env.get('NXW_EXTENDED_VA') == '1' or (env.get('NXW_EXTENDED_VA') != '0' and max(_gb('mem_reserve'), _gb('mem_alias')) > 6):
+          ents['com.apple.developer.kernel.extended-virtual-addressing'] = True
       t(f'entitlements asked for: {", ".join(ents)} (' + str(macho_sign.sign(str(app / 'DmIOS'), bundle_id, ents)) + '-byte ad-hoc signature)')
 
     if exe_only:
